@@ -190,28 +190,55 @@ describe('Tasks endpoints', () => {
     assert.equal(parsedUrl.searchParams.get('cursor'), 'c1');
   });
 
-  it('aborts and times out tasks.wait cleanly', async () => {
+  it('aborts and enforces strict total deadline on tasks.wait and tasks.generate even when fetch ignores AbortSignal', async () => {
     const client = new NsfwApi({
       apiKey: 'sk-test',
-      fetch: async () =>
-        jsonResponse({
+      fetch: async () => {
+        // Intentionally ignore init.signal and resolve late, reproducing slow/stalled transports.
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        return jsonResponse({
           id: 'task_slow',
           model: 'seedance-2.0',
-          status: 'generating',
+          status: 'success',
           input: {},
-          output: null,
+          output: { urls: ['https://cdn.nsfwapi.io/results/late.mp4'], expires_at: null },
           error: null,
           cost: '0.500',
           refunded: false,
           created_at: '2026-12-16T00:00:00Z',
-          completed_at: null,
-        }),
+          completed_at: '2026-12-16T00:00:01Z',
+        });
+      },
     });
 
+    const t0 = Date.now();
     await assert.rejects(
       () => client.tasks.wait('task_slow', { intervalMs: 10, timeoutMs: 25 }),
       (err) => err instanceof NsfwApiTimeoutError && err.code === 'timeout',
     );
+    const elapsedWait = Date.now() - t0;
+    assert.ok(elapsedWait < 250, `expected wait timeout < 250ms, got ${elapsedWait}ms`);
+
+    const t1 = Date.now();
+    await assert.rejects(
+      () => client.tasks.generate({ model: 'seedream-5.5', input: { prompt: 'slow' } }, { timeoutMs: 25, intervalMs: 10 }),
+      (err) => err instanceof NsfwApiTimeoutError && err.code === 'timeout',
+    );
+    const elapsedGen = Date.now() - t1;
+    assert.ok(elapsedGen < 250, `expected generate timeout < 250ms, got ${elapsedGen}ms`);
+
+    const retryClient = new NsfwApi({
+      apiKey: 'sk-test',
+      maxRetries: 2,
+      fetch: async () => jsonResponse({ error: { code: 'model_unavailable', message: 'busy' } }, 503),
+    });
+    const t2 = Date.now();
+    await assert.rejects(
+      () => retryClient.tasks.wait('task_retry', { timeoutMs: 25, intervalMs: 10 }),
+      (err) => err instanceof NsfwApiTimeoutError && err.code === 'timeout',
+    );
+    const elapsedRetry = Date.now() - t2;
+    assert.ok(elapsedRetry < 250, `expected retry deadline timeout < 250ms, got ${elapsedRetry}ms`);
 
     const ac = new AbortController();
     ac.abort(new Error('cancelled-by-user'));

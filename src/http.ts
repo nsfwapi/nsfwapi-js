@@ -17,6 +17,8 @@ export interface HttpRequest {
   body?: BodyInit;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Optional absolute epoch ms deadline; takes precedence over timeoutMs when tighter. */
+  deadlineMs?: number;
   retryable?: boolean;
 }
 
@@ -88,34 +90,106 @@ function parseErrorBody(text: string): { code?: string; message?: string; detail
   return {};
 }
 
+function raceWithDeadline<T>(
+  promise: Promise<T>,
+  remainingMs: number,
+  timeoutMessage: string,
+  onTimeout: () => void,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!Number.isFinite(remainingMs) && !signal) {
+    return promise;
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onTimeout();
+      reject(signal?.reason ?? createAbortError());
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (Number.isFinite(remainingMs)) {
+      if (remainingMs <= 0) {
+        settled = true;
+        cleanup();
+        onTimeout();
+        reject(new NsfwApiTimeoutError(timeoutMessage));
+        return;
+      }
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        onTimeout();
+        reject(new NsfwApiTimeoutError(timeoutMessage));
+      }, remainingMs);
+    }
+
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
 export class HttpClient {
   constructor(private readonly config: HttpClientConfig) {}
 
   async request<T>(req: HttpRequest): Promise<T> {
     const url = buildUrl(this.config.baseUrl, req.path, req.query);
     const timeoutMs = req.timeoutMs ?? this.config.timeoutMs;
+    const ownDeadline = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+    const deadline =
+      req.deadlineMs !== undefined ? Math.min(ownDeadline, req.deadlineMs) : ownDeadline;
+    const timeoutLabel = Number.isFinite(deadline)
+      ? `Request timed out after ${timeoutMs} ms.`
+      : 'Request timed out.';
+
     const canRetry = req.retryable ?? req.method === 'GET';
     const maxAttempts = canRetry ? this.config.maxRetries + 1 : 1;
 
     let attempt = 0;
     while (true) {
       attempt += 1;
-      const controller = new AbortController();
-      let timedOut = false;
+      if (req.signal?.aborted) throw req.signal.reason ?? createAbortError();
 
-      const onOuterAbort = () => controller.abort(req.signal?.reason ?? createAbortError());
-      if (req.signal) {
-        if (req.signal.aborted) throw req.signal.reason ?? createAbortError();
-        req.signal.addEventListener('abort', onOuterAbort, { once: true });
+      const remainingBefore = deadline - Date.now();
+      if (remainingBefore <= 0) {
+        throw new NsfwApiTimeoutError(timeoutLabel);
       }
 
-      const timer =
-        timeoutMs > 0
-          ? setTimeout(() => {
-              timedOut = true;
-              controller.abort();
-            }, timeoutMs)
-          : undefined;
+      const controller = new AbortController();
+      const onOuterAbort = () => controller.abort(req.signal?.reason ?? createAbortError());
+      if (req.signal) {
+        req.signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
 
       try {
         const headers: Record<string, string> = {
@@ -124,12 +198,20 @@ export class HttpClient {
           ...req.headers,
         };
 
-        const response = await this.config.fetchImpl(url, {
+        const fetchPromise = this.config.fetchImpl(url, {
           method: req.method,
           headers,
           body: req.body,
           signal: controller.signal,
         });
+
+        const response = await raceWithDeadline(
+          fetchPromise,
+          remainingBefore,
+          timeoutLabel,
+          () => controller.abort(),
+          req.signal,
+        );
 
         const requestId =
           response.headers.get('x-request-id') ??
@@ -138,7 +220,14 @@ export class HttpClient {
         const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
 
         if (!response.ok) {
-          const text = await response.text();
+          const remainingForBody = deadline - Date.now();
+          const text = await raceWithDeadline(
+            response.text(),
+            remainingForBody,
+            timeoutLabel,
+            () => controller.abort(),
+            req.signal,
+          );
           const parsed = parseErrorBody(text);
           const error = new NsfwApiError({
             status: response.status,
@@ -154,6 +243,10 @@ export class HttpClient {
               retryAfterSeconds !== undefined
                 ? retryAfterSeconds * 1000
                 : Math.min(500 * 2 ** (attempt - 1), 10_000);
+            const remainingForRetry = deadline - Date.now();
+            if (remainingForRetry <= 0 || delayMs >= remainingForRetry) {
+              throw new NsfwApiTimeoutError(timeoutLabel, error);
+            }
             await sleep(delayMs, req.signal);
             continue;
           }
@@ -164,18 +257,22 @@ export class HttpClient {
           return undefined as T;
         }
 
-        return (await response.json()) as T;
+        const remainingForJson = deadline - Date.now();
+        return await raceWithDeadline(
+          response.json() as Promise<T>,
+          remainingForJson,
+          timeoutLabel,
+          () => controller.abort(),
+          req.signal,
+        );
       } catch (err) {
+        if (err instanceof NsfwApiTimeoutError) throw err;
         if (err instanceof NsfwApiError) throw err;
         if (req.signal?.aborted) throw req.signal.reason ?? createAbortError();
 
-        if (timedOut) {
-          const timeoutErr = new NsfwApiTimeoutError(`Request timed out after ${timeoutMs} ms.`, err);
-          if (attempt < maxAttempts) {
-            await sleep(Math.min(500 * 2 ** (attempt - 1), 10_000), req.signal);
-            continue;
-          }
-          throw timeoutErr;
+        const remainingAfterErr = deadline - Date.now();
+        if (remainingAfterErr <= 0) {
+          throw new NsfwApiTimeoutError(timeoutLabel, err);
         }
 
         const networkErr = new NsfwApiError({
@@ -185,12 +282,15 @@ export class HttpClient {
           cause: err,
         });
         if (attempt < maxAttempts) {
-          await sleep(Math.min(500 * 2 ** (attempt - 1), 10_000), req.signal);
+          const delayMs = Math.min(500 * 2 ** (attempt - 1), 10_000);
+          if (delayMs >= remainingAfterErr) {
+            throw new NsfwApiTimeoutError(timeoutLabel, networkErr);
+          }
+          await sleep(delayMs, req.signal);
           continue;
         }
         throw networkErr;
       } finally {
-        if (timer !== undefined) clearTimeout(timer);
         if (req.signal) req.signal.removeEventListener('abort', onOuterAbort);
       }
     }

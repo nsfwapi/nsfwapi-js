@@ -58,8 +58,11 @@ export class ModelsResource {
 export class TasksResource {
   constructor(private readonly http: HttpClient) {}
 
-  /** Create an asynchronous image or video generation task. */
-  create(params: CreateTaskParams, options?: CreateTaskOptions): Promise<Task> {
+  private createWithDeadline(
+    params: CreateTaskParams,
+    options: CreateTaskOptions | undefined,
+    deadlineMs?: number,
+  ): Promise<Task> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -82,19 +85,30 @@ export class TasksResource {
       body: JSON.stringify(payload),
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
+      deadlineMs,
       // Safe to retry only when the caller provided an Idempotency-Key
       retryable: Boolean(options?.idempotencyKey),
     });
   }
 
-  /** Fetch one task by ID. */
-  get(id: string, options?: RequestOptions): Promise<Task> {
+  /** Create an asynchronous image or video generation task. */
+  create(params: CreateTaskParams, options?: CreateTaskOptions): Promise<Task> {
+    return this.createWithDeadline(params, options);
+  }
+
+  private getWithDeadline(id: string, options: RequestOptions | undefined, deadlineMs?: number): Promise<Task> {
     return this.http.request<Task>({
       method: 'GET',
       path: `/tasks/${encodeURIComponent(id)}`,
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
+      deadlineMs,
     });
+  }
+
+  /** Fetch one task by ID. */
+  get(id: string, options?: RequestOptions): Promise<Task> {
+    return this.getWithDeadline(id, options);
   }
 
   /** List tasks (newest first, cursor paginated). */
@@ -115,12 +129,9 @@ export class TasksResource {
     });
   }
 
-  /** Poll a task until it reaches a terminal state (`success` or `fail`). */
-  async wait(id: string, options?: WaitTaskOptions): Promise<Task> {
+  private async waitUntil(id: string, options: WaitTaskOptions | undefined, deadline: number, timeoutMs: number): Promise<Task> {
     const intervalMs = options?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-    const timeoutMs = options?.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
     const signal = options?.signal;
-    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
 
     while (true) {
       if (signal?.aborted) throw signal.reason ?? createAbortError();
@@ -129,10 +140,14 @@ export class TasksResource {
         throw new NsfwApiTimeoutError(`Task ${id} did not finish within ${timeoutMs} ms.`);
       }
 
-      const task = await this.get(id, {
-        signal,
-        timeoutMs: Number.isFinite(remaining) ? Math.min(remaining, DEFAULT_TIMEOUT_MS) : undefined,
-      });
+      const task = await this.getWithDeadline(
+        id,
+        {
+          signal,
+          timeoutMs: Number.isFinite(remaining) ? Math.min(remaining, DEFAULT_TIMEOUT_MS) : undefined,
+        },
+        deadline,
+      );
       options?.onPoll?.(task);
 
       if (TERMINAL_STATUSES.has(task.status)) {
@@ -147,22 +162,40 @@ export class TasksResource {
     }
   }
 
-  /** Create a task and poll until it finishes (`success` or `fail`). */
+  /** Poll a task until it reaches a terminal state (`success` or `fail`). */
+  async wait(id: string, options?: WaitTaskOptions): Promise<Task> {
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+    return this.waitUntil(id, options, deadline, timeoutMs);
+  }
+
+  /** Create a task and poll until it finishes (`success` or `fail`) within a single total deadline. */
   async generate(params: CreateTaskParams, options?: GenerateTaskOptions): Promise<Task> {
-    const created = await this.create(params, {
-      idempotencyKey: options?.idempotencyKey,
-      signal: options?.signal,
-      timeoutMs: options?.requestTimeoutMs,
-    });
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Infinity;
+    const remainingForCreate = deadline - Date.now();
+    if (remainingForCreate <= 0) {
+      throw new NsfwApiTimeoutError(`Task generation timed out after ${timeoutMs} ms.`);
+    }
+
+    const createTimeout =
+      options?.requestTimeoutMs !== undefined && Number.isFinite(remainingForCreate)
+        ? Math.min(options.requestTimeoutMs, remainingForCreate)
+        : options?.requestTimeoutMs ?? (Number.isFinite(remainingForCreate) ? remainingForCreate : undefined);
+
+    const created = await this.createWithDeadline(
+      params,
+      {
+        idempotencyKey: options?.idempotencyKey,
+        signal: options?.signal,
+        timeoutMs: createTimeout,
+      },
+      deadline,
+    );
     if (TERMINAL_STATUSES.has(created.status)) {
       return created;
     }
-    return this.wait(created.id, {
-      intervalMs: options?.intervalMs,
-      timeoutMs: options?.timeoutMs,
-      signal: options?.signal,
-      onPoll: options?.onPoll,
-    });
+    return this.waitUntil(created.id, options, deadline, timeoutMs);
   }
 }
 
@@ -174,6 +207,10 @@ export class FilesResource {
    * Uploaded files are retained for 24 hours and can be passed as task input URLs.
    */
   async upload(input: FileUploadInput, options?: UploadFileOptions): Promise<UploadedFile> {
+    if ((options?.model !== undefined) !== (options?.field !== undefined)) {
+      throw new Error('`model` and `field` must be provided together (or both omitted).');
+    }
+
     let blob: Blob;
     let filename = options?.filename;
 
@@ -214,6 +251,10 @@ export class FilesResource {
 
   /** Import a file from a public `https://` URL and store it for 24 hours. */
   uploadFromUrl(url: string, options?: UploadFromUrlOptions): Promise<UploadedFile> {
+    if ((options?.model !== undefined) !== (options?.field !== undefined)) {
+      throw new Error('`model` and `field` must be provided together (or both omitted).');
+    }
+
     const payload: Record<string, string> = { url };
     if (options?.name !== undefined) payload.name = options.name;
     if (options?.model !== undefined) payload.model = options.model;
