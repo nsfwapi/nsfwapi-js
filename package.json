@@ -1,0 +1,67 @@
+{
+  "name": "nsfwapi",
+  "version": "0.1.0",
+  "description": "Official Node.js and TypeScript SDK for NSFW API (nsfwapi.io) — asynchronous AI image and video generation.",
+  "homepage": "https://nsfwapi.io",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nsfwapi/nsfwapi-js.git"
+  },
+  "bugs": {
+    "url": "https://github.com/nsfwapi/nsfwapi-js/issues"
+  },
+  "author": "NSFW API <support@nsfwapi.io>",
+  "license": "MIT",
+  "keywords": [
+    "nsfwapi",
+    "ai",
+    "image-generation",
+    "video-generation",
+    "text-to-image",
+    "text-to-video",
+    "image-to-video",
+    "image-editing",
+    "sdk",
+    "typescript",
+    "api-client",
+    "webhooks",
+    "generative-ai"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build:esm": "tsc -p tsconfig.esm.json",
+    "build:cjs": "tsc -p tsconfig.cjs.json",
+    "build": "npm run clean && npm run build:esm && npm run build:cjs && node scripts/finalize-dist.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/sdk.test.mjs test/cjs-smoke.cjs",
+    "prepublishOnly": "npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
