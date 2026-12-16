@@ -244,6 +244,43 @@ describe('Tasks endpoints', () => {
     ac.abort(new Error('cancelled-by-user'));
     await assert.rejects(() => client.tasks.wait('task_slow', { signal: ac.signal }), /cancelled-by-user/);
   });
+
+  it('preserves shorter client.timeoutMs on individual requests inside long wait/generate calls', async () => {
+    const shortClient = new NsfwApi({
+      apiKey: 'sk-test',
+      timeoutMs: 25,
+      maxRetries: 0,
+      fetch: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        return jsonResponse({
+          id: 'task_slow',
+          model: 'seedream-5.5',
+          status: 'success',
+          input: {},
+          output: { urls: ['https://cdn.nsfwapi.io/results/1.png'], expires_at: null },
+          error: null,
+          cost: '0.035',
+          refunded: false,
+          created_at: '2026-12-16T00:00:00Z',
+          completed_at: '2026-12-16T00:00:01Z',
+        });
+      },
+    });
+
+    const t0 = Date.now();
+    await assert.rejects(
+      () => shortClient.tasks.wait('task_slow', { timeoutMs: 5000, intervalMs: 10 }),
+      (err) => err instanceof NsfwApiTimeoutError && err.code === 'timeout',
+    );
+    assert.ok(Date.now() - t0 < 250, 'wait() must not override shorter client.timeoutMs');
+
+    const t1 = Date.now();
+    await assert.rejects(
+      () => shortClient.tasks.generate({ model: 'seedream-5.5', input: { prompt: 'slow' } }, { timeoutMs: 5000 }),
+      (err) => err instanceof NsfwApiTimeoutError && err.code === 'timeout',
+    );
+    assert.ok(Date.now() - t1 < 250, 'generate() must not override shorter client.timeoutMs');
+  });
 });
 
 describe('Files endpoints', () => {

@@ -129,7 +129,13 @@ export class TasksResource {
     });
   }
 
-  private async waitUntil(id: string, options: WaitTaskOptions | undefined, deadline: number, timeoutMs: number): Promise<Task> {
+  private async waitUntil(
+    id: string,
+    options: WaitTaskOptions | undefined,
+    deadline: number,
+    timeoutMs: number,
+    requestTimeoutMs?: number,
+  ): Promise<Task> {
     const intervalMs = options?.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const signal = options?.signal;
 
@@ -140,11 +146,13 @@ export class TasksResource {
         throw new NsfwApiTimeoutError(`Task ${id} did not finish within ${timeoutMs} ms.`);
       }
 
+      // Leave timeoutMs undefined unless requestTimeoutMs was explicitly set so HttpClient
+      // enforces Math.min(client.timeoutMs, remainingDeadlineMs) on every poll request.
       const task = await this.getWithDeadline(
         id,
         {
           signal,
-          timeoutMs: Number.isFinite(remaining) ? Math.min(remaining, DEFAULT_TIMEOUT_MS) : undefined,
+          timeoutMs: requestTimeoutMs,
         },
         deadline,
       );
@@ -178,24 +186,19 @@ export class TasksResource {
       throw new NsfwApiTimeoutError(`Task generation timed out after ${timeoutMs} ms.`);
     }
 
-    const createTimeout =
-      options?.requestTimeoutMs !== undefined && Number.isFinite(remainingForCreate)
-        ? Math.min(options.requestTimeoutMs, remainingForCreate)
-        : options?.requestTimeoutMs ?? (Number.isFinite(remainingForCreate) ? remainingForCreate : undefined);
-
     const created = await this.createWithDeadline(
       params,
       {
         idempotencyKey: options?.idempotencyKey,
         signal: options?.signal,
-        timeoutMs: createTimeout,
+        timeoutMs: options?.requestTimeoutMs,
       },
       deadline,
     );
     if (TERMINAL_STATUSES.has(created.status)) {
       return created;
     }
-    return this.waitUntil(created.id, options, deadline, timeoutMs);
+    return this.waitUntil(created.id, options, deadline, timeoutMs, options?.requestTimeoutMs);
   }
 }
 
