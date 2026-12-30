@@ -8,21 +8,25 @@ Official Node.js and TypeScript SDK for [NSFW API](https://nsfwapi.io) — async
 
 ## Installation
 
+Build the public GitHub tag from the application directory that contains your `package.json`. The package is currently unavailable on the public npm registry.
+
 ```bash
-npm install nsfwapi
+git clone --branch v0.1.0 --depth 1 https://github.com/nsfwapi/nsfwapi-js.git
+(cd nsfwapi-js && npm install && npm run build && npm pack)
+npm install ./nsfwapi-js/nsfwapi-0.1.0.tgz
 ```
 
-Requires Node.js 18 or later.
+Requires Node.js 18 or later. The examples use TypeScript and ESM. In CommonJS, load the same client with `const { NsfwApi } = require('nsfwapi')` and run asynchronous calls inside an async function.
 
 ## Quick start
 
-Set your API key from the [NSFW API Console](https://nsfwapi.io/docs/authentication):
+Use an unexpired key with access to the model you want to run. See [Authentication](https://nsfwapi.io/docs/authentication).
 
 ```bash
 export NSFWAPI_KEY="sk-..."
 ```
 
-Generate an image in one call:
+Generate one 2k image (USD 0.035 for this text-only request). For recoverable submissions, use the saved-request example under Tasks.
 
 ```ts
 import { NsfwApi } from 'nsfwapi';
@@ -55,7 +59,7 @@ const client = new NsfwApi({
   apiKey: process.env.NSFWAPI_KEY, // defaults to process.env.NSFWAPI_KEY
   baseUrl: 'https://nsfwapi.io/api/v1', // default
   timeoutMs: 30_000, // default per-request timeout
-  maxRetries: 2, // retries for GET and idempotent POST on 429/5xx/network errors
+  maxRetries: 2, // retries for GET and idempotent POST on 429, 500, 502, 503, 504 or network errors
 });
 ```
 
@@ -67,12 +71,19 @@ const model = await client.models.get('seedance-2.0');
 console.log(model.input_schema, model.pricing);
 ```
 
+The list reflects your key’s model access. The [public model catalog](https://nsfwapi.io/docs/models) includes every model’s accepted inputs, combinations and prices. For example, Seedance 2.5 uses a separate request to render a successful draft.
+
 ### Tasks
 
+Save the request body and a UUID before submitting. Run this preparation step once per intended task, in its own job directory. This five-second, text-only Seedance 2.0 request costs USD 0.805 at 720p.
+
 ```ts
-// Create with an Idempotency-Key so retries never double-charge
-const created = await client.tasks.create(
-  {
+import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+
+const job = {
+  idempotencyKey: randomUUID(),
+  body: {
     model: 'seedance-2.0',
     input: {
       prompt: 'a paper boat drifting down a rainy street at night, slow dolly shot',
@@ -81,10 +92,19 @@ const created = await client.tasks.create(
       aspect_ratio: '16:9',
       generate_audio: true,
     },
-    callback_url: 'https://example.com/webhooks/nsfwapi',
   },
-  { idempotencyKey: crypto.randomUUID() },
-);
+};
+
+await writeFile('job.json', JSON.stringify(job), { flag: 'wx', mode: 0o600 });
+```
+
+Submit the saved request. If creation times out before you receive an ID, rerun this step with the same file within the key retention window (at least 24 hours). First creation returns HTTP 201. A replay returns HTTP 200 with the original task and no second charge. The SDK returns the task body in both cases. Changing the body under the same key raises HTTP 409 (`idempotency_conflict`).
+
+```ts
+import { readFile } from 'node:fs/promises';
+
+const { body, idempotencyKey } = JSON.parse(await readFile('job.json', 'utf8'));
+const created = await client.tasks.create(body, { idempotencyKey });
 
 // Poll manually or wait until completion
 const done = await client.tasks.wait(created.id, {
@@ -97,6 +117,12 @@ const done = await client.tasks.wait(created.id, {
 const page = await client.tasks.list({ status: 'success', limit: 20 });
 ```
 
+After a polling timeout, resume `tasks.wait` with the known task ID. A terminal `fail` returns a task with error and refund information. Starting a new paid attempt requires a new key. If you lose the key or its retention window has passed, check recent tasks before resubmitting.
+
+Read the terminal task’s `cost` as a USD decimal string. Seedream 5.5 Layers accepts `max_images` (2–30, default 10). Seedream 5.0 Pro Layers reserves for 17 images and accepts no count input. Both settle on the number of delivered images, including the base. The API returns this rule in `pricing.settle`; the v0.1.0 TypeScript declaration omits it. Use the [billing guide](https://nsfwapi.io/docs/billing) when interpreting a hold.
+
+Read result files from `output.urls`. Optional layer metadata follows URL order. Seedance and Wan can report rendered `duration_seconds`; only Seedance can return a seed or a requested last frame. See [video output options](https://nsfwapi.io/docs/video-generation#other-output-options).
+
 ### File uploads (24-hour input hosting)
 
 Uploading is free (requires an account balance above zero) and returns a `https://cdn.nsfwapi.io/inputs/...` URL valid for 24 hours:
@@ -108,7 +134,7 @@ const uploaded = await client.files.upload('./portrait.png', {
   field: 'reference_images',
 });
 
-// Or import from a public HTTPS URL
+// Or replace this example URL with your own public HTTPS image
 const imported = await client.files.uploadFromUrl('https://example.com/photos/portrait.png', {
   model: 'seedance-2.0',
   field: 'reference_images',
@@ -129,7 +155,7 @@ console.log(balance.balance, balance.currency, balance.key);
 
 ### Webhook verification
 
-Verify incoming `X-Webhook-Timestamp` and `X-Webhook-Signature` (`v1=<hex>`) headers against the raw request body before parsing JSON:
+To receive task events, include your public HTTPS handler URL as `callback_url` in the saved create body. Verify incoming `X-Webhook-Timestamp` and `X-Webhook-Signature` (`v1=<hex>`) headers against the raw request body before parsing JSON. Set `NSFWAPI_WEBHOOK_SECRET` to your account signing secret.
 
 ```ts
 import { verifyWebhookSignature } from 'nsfwapi';
@@ -160,6 +186,8 @@ try {
     console.error('Timed out:', err.message);
   } else if (err instanceof NsfwApiError) {
     console.error(err.status, err.code, err.message, err.details, err.requestId);
+  } else {
+    throw err;
   }
 }
 ```

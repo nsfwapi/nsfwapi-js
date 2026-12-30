@@ -63,7 +63,7 @@ describe('Models and Balance endpoints', () => {
         requests.push({ url: String(url), method: init?.method });
         if (String(url).endsWith('/models')) {
           return jsonResponse({
-            data: [{ id: 'seedream-5.5', type: 'image', name: 'Seedream 5.5', description: 'Image model', input_schema: {}, pricing: { type: 'per_task', price: '0.035' } }],
+            data: [{ id: 'seedream-5.5', type: 'image', name: 'Seedream 5.5', description: 'Image model', input_schema: {}, pricing: { type: 'per_image', price: '0.035' } }],
           });
         }
         return jsonResponse({
@@ -190,6 +190,33 @@ describe('Tasks endpoints', () => {
     assert.equal(parsedUrl.searchParams.get('cursor'), 'c1');
   });
 
+  it('recovers a lost create response and surfaces a conflicting replay', async () => {
+    const body = { model: 'seedream-5.5', input: { prompt: 'a lighthouse' } };
+    const options = { idempotencyKey: 'saved-job-key' };
+    const task = { id: 'task_saved', status: 'waiting', cost: '0.035' };
+    const requests = [];
+    const client = new NsfwApi({
+      apiKey: 'sk-test',
+      fetch: async (_url, init) => {
+        requests.push(init);
+        if (requests.length === 1) return new Promise(() => {});
+        if (init.body !== requests[0].body) {
+          return jsonResponse({ error: { code: 'idempotency_conflict', message: 'Body changed' } }, 409);
+        }
+        return jsonResponse(task, 200, { 'Idempotent-Replayed': 'true' });
+      },
+    });
+
+    await assert.rejects(client.tasks.create(body, { ...options, timeoutMs: 20 }), NsfwApiTimeoutError);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(await client.tasks.create(body, options), task);
+    await assert.rejects(
+      client.tasks.create({ ...body, input: { prompt: 'changed' } }, options),
+      (err) => err instanceof NsfwApiError && err.status === 409 && err.code === 'idempotency_conflict',
+    );
+    assert.deepEqual(requests.map((req) => req.headers['Idempotency-Key']), Array(3).fill(options.idempotencyKey));
+  });
+
   it('aborts and enforces strict total deadline on tasks.wait and tasks.generate even when fetch ignores AbortSignal', async () => {
     const client = new NsfwApi({
       apiKey: 'sk-test',
@@ -200,10 +227,10 @@ describe('Tasks endpoints', () => {
           id: 'task_slow',
           model: 'seedance-2.0',
           status: 'success',
-          input: {},
+          input: { prompt: 'a paper boat', duration: 5, resolution: '720p' },
           output: { urls: ['https://cdn.nsfwapi.io/results/late.mp4'], expires_at: null },
           error: null,
-          cost: '0.500',
+          cost: '0.805',
           refunded: false,
           created_at: '2026-12-16T00:00:00Z',
           completed_at: '2026-12-16T00:00:01Z',
