@@ -121,7 +121,7 @@ After a polling timeout, resume `tasks.wait` with the known task ID. A terminal 
 
 Read the terminal task’s `cost` as a USD decimal string. Seedream 5.5 Layers accepts `max_images` (2–30, default 10). Seedream 5.0 Pro Layers reserves for 17 images and accepts no count input. Both settle on the number of delivered images, including the base. The API returns this rule in `pricing.settle`; the v0.1.0 TypeScript declaration omits it. Use the [billing guide](https://nsfwapi.io/docs/billing) when interpreting a hold.
 
-Read result files from `output.urls`. Optional layer metadata follows URL order. Seedance and Wan can report rendered `duration_seconds`; only Seedance can return a seed or a requested last frame. See [video output options](https://nsfwapi.io/docs/video-generation#other-output-options).
+Read result files from `output.urls`. Optional layer metadata follows URL order. Seedance, Wan and HappyWan may report `output.duration_seconds`. Only Seedance can return a seed. Seedance, `happywan` and `happywan-prime` support `return_last_frame` for an optional `output.last_frame_url`. HappyWan accepts 2–45 seconds or `-1` and no seed. When Prime reports `pricing.alt.input_only`, apply that rate only to reference video seconds and the regular rate to output. See [video output options](https://nsfwapi.io/docs/video-generation#other-output-options).
 
 ### File uploads (24-hour input hosting)
 

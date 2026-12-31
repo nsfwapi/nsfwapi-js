@@ -119,6 +119,8 @@ export interface PricingRule {
     price?: string;
     prices?: Record<string, string>;
     add_quantity?: number;
+    /** When true, only reference input seconds use these rates. */
+    input_only?: boolean;
   };
 }
 
