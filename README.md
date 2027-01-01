@@ -11,9 +11,9 @@ Official Node.js and TypeScript SDK for [NSFW API](https://nsfwapi.io) — async
 Build the public GitHub tag from the application directory that contains your `package.json`. The package is currently unavailable on the public npm registry.
 
 ```bash
-git clone --branch v0.1.0 --depth 1 https://github.com/nsfwapi/nsfwapi-js.git
+git clone --branch v0.1.1 --depth 1 https://github.com/nsfwapi/nsfwapi-js.git
 (cd nsfwapi-js && npm install && npm run build && npm pack)
-npm install ./nsfwapi-js/nsfwapi-0.1.0.tgz
+npm install ./nsfwapi-js/nsfwapi-0.1.1.tgz
 ```
 
 Requires Node.js 18 or later. The examples use TypeScript and ESM. In CommonJS, load the same client with `const { NsfwApi } = require('nsfwapi')` and run asynchronous calls inside an async function.
